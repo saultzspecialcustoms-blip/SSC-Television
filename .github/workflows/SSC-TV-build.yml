@@ -1,0 +1,113 @@
+name: SSC Television x86 build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'SSC_Television_Source_v0.1.zip'
+      - '.github/workflows/SSC-TV-build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract SSC source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath SSC_Television_Source_v0.1.zip -DestinationPath work -Force
+          if (!(Test-Path work/PipBoyVideoPlayer-main/src/ssc/television.cpp)) { throw 'SSC source missing' }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          install: >-
+            mingw-w64-i686-gcc mingw-w64-i686-nasm mingw-w64-i686-pkgconf
+            make tar xz curl unzip
+      - name: Fetch verified sources and build x86 FFmpeg
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd work/PipBoyVideoPlayer-main
+          mkdir -p external .cache build-ffmpeg
+          curl --fail --location --retry 3 https://github.com/xNVSE/NVSE/archive/refs/tags/6.4.5.zip -o .cache/xnvse.zip
+          echo 'a4c03b13bbc810a5452abc04b1bbdecb7881c766d56cf46b6035f5df5efdf343  .cache/xnvse.zip' | sha256sum -c -
+          unzip -q .cache/xnvse.zip -d external
+          curl --fail --location --retry 3 https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz -o .cache/ffmpeg-8.1.2.tar.xz
+          echo '464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c  .cache/ffmpeg-8.1.2.tar.xz' | sha256sum -c -
+          tar -xf .cache/ffmpeg-8.1.2.tar.xz -C external
+          cd build-ffmpeg
+          ../external/ffmpeg-8.1.2/configure \
+            --prefix="$(pwd)/../external/ffmpeg-8.1.2-i686" \
+            --arch=x86 --target-os=mingw32 --enable-shared --disable-static \
+            --disable-programs --disable-doc --disable-debug --disable-autodetect \
+            --disable-network --disable-everything --disable-avdevice --disable-avfilter \
+            --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample \
+            --enable-decoder=h264,aac --enable-demuxer=mov --enable-parser=h264,aac \
+            --enable-w32threads --extra-cflags=-D_WIN32_WINNT=0x0601 \
+            --extra-ldflags=-static-libgcc '--extra-libs=-Wl,-Bstatic,-lwinpthread,-Bdynamic'
+          make -j2
+          make install
+      - name: Compile standalone SSC Television DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = 'work/PipBoyVideoPlayer-main'
+          cmake -S $src -B build-ssc -G 'Visual Studio 17 2022' -A Win32 -DPBVP_BUILD_TESTS=OFF
+          if ($LASTEXITCODE) { throw 'CMake configuration failed' }
+          cmake --build build-ssc --config Release --target SSC_Television --parallel 2
+          if ($LASTEXITCODE) { throw 'SSC compilation failed' }
+          $dll = 'build-ssc/Release/SSC_Television.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL missing' }
+          $b = [IO.File]::ReadAllBytes((Resolve-Path $dll))
+          $pe = [BitConverter]::ToInt32($b,60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x14c -or ([BitConverter]::ToUInt16($b,$pe+22) -band 0x2000) -eq 0) { throw 'Not an x86 PE DLL' }
+      - name: Package MO2 test and dependency source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = 'work/PipBoyVideoPlayer-main'
+          $base = 'stage/NVSE/Plugins/SSC_Television'
+          New-Item -ItemType Directory -Force "$base/bin", "$base/Videos", 'stage/docs', 'ffmpeg-source' | Out-Null
+          Copy-Item build-ssc/Release/SSC_Television.dll stage/NVSE/Plugins/
+          foreach ($name in @('avcodec-62.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll')) {
+            $p = "$src/external/ffmpeg-8.1.2-i686/bin/$name"
+            if (!(Test-Path $p)) { throw "Missing FFmpeg runtime $name" }
+            Copy-Item $p "$base/bin/"
+          }
+          @'
+          [Test]
+          DiagnosticHotkey=0
+          '@ | Set-Content -Encoding ascii "$base/SSC_Television.ini"
+          'Copy your local Throttles on the Right.mp4 here.' | Set-Content "$base/Videos/README.txt"
+          Copy-Item "$src/SSC_README.md" stage/docs/
+          Copy-Item "$src/LICENSE" stage/docs/PipBoyVideoPlayer-MIT.txt
+          Copy-Item "$src/THIRD_PARTY_NOTICES.md" stage/docs/
+          Copy-Item "$src/external/ffmpeg-8.1.2/COPYING.LGPLv2.1" stage/docs/FFmpeg-LGPL.txt
+          Copy-Item "$src/external/ffmpeg-8.1.2/LICENSE.md" stage/docs/FFmpeg-LICENSE.md
+          Copy-Item "$src/.cache/ffmpeg-8.1.2.tar.xz" ffmpeg-source/
+          Copy-Item "$src/external/ffmpeg-8.1.2/COPYING.LGPLv2.1" ffmpeg-source/
+          Copy-Item "$src/dependencies/ffmpeg-8.1.2.json" ffmpeg-source/upstream-manifest.json
+          Copy-Item .github/workflows/SSC-TV-build.yml ffmpeg-source/build-recipe.yml
+          $p = 'C:/msys64/mingw32/share/licenses/winpthreads/COPYING'
+          if (Test-Path $p) { Copy-Item $p stage/docs/winpthreads-LICENSE.txt; Copy-Item $p ffmpeg-source/winpthreads-LICENSE.txt }
+          Compress-Archive -Path stage/* -DestinationPath SSC-Television-MO2.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSC-Television-MO2
+          path: SSC-Television-MO2.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSC-Television-FFmpeg-source
+          path: ffmpeg-source/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: SSC-Television-build-diagnostics
+          path: |
+            work/PipBoyVideoPlayer-main/build-ffmpeg/ffbuild/config.log
+            build-ssc/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
